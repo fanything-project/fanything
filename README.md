@@ -295,6 +295,22 @@ The command emits one JSON object per fingerprint:
 {"mode":"passive","protocol":"tls","role":"client","fingerprint":"fan1:tls:client:passive:...:sha256:...","fingerprint_simhash128":"fan1:tls:client:passive:...:simhash128:...","features":"tls|client|...","sha256":"...","simhash128":"...","flow":{"src":"192.0.2.10","sport":51514,"dst":"198.51.100.20","dport":443}}
 ```
 
+Use `--ssldump-compatible` to compare passive TLS and X.509 fingerprints with
+ssldump on the same capture. It selects the feature strings used by ssldump
+for those records. Run the extractor with its default options to use the
+canonical FAN/1 feature strings.
+
+```bash
+python3 fanfp.py --ssldump-compatible capture.pcap
+ssldump -n -j -N -r capture.pcap
+```
+
+Compare fanything's `features` and `fingerprint` fields with ssldump's
+`fan1_tls_features` and `fan1_tls_fp` or the corresponding `fan1_x509_*` fields.
+Compatible certificate fingerprints use the system's shared OpenSSL
+`libcrypto` (1.1.1 or later). The comparison covers cleartext handshakes
+read by the passive Python extractor.
+
 Cluster similar observations by SimHash distance:
 
 ```bash

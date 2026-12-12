@@ -45,6 +45,12 @@ It preserves observed list order after GREASE removal. Because client `e=` keeps
 wire order, clients that vary extension order produce different full
 fingerprints.
 
+For comparison with ssldump, use `fanfp.py --ssldump-compatible`. This form
+keeps GREASE IDs in the client supported-group list and leaves the client
+`sv`, `alpn`, and `sig` fields empty. The server extension list retains
+compatibility extension types `0`, `11`, and `35` when present. Its `sv`
+field is empty. The cipher and extension lists still omit GREASE IDs.
+
 ## Proposal for ServerHello Stability
 
 Issue [#6](https://github.com/fanything-project/fanything/issues/6) shows a

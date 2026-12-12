@@ -178,6 +178,33 @@ def test_tls_server_hello_volatile_extensions() -> None:
     resumed = fanfp.parse_tls_handshake(tls_server_hello([65281]))
     assert initial == resumed
     assert initial == [("server", "tls|server|v=771|c=49200|e=65281|sv=")]
+    compat = fanfp.parse_tls_handshake(
+        tls_server_hello([0, 0x1A1A, 11, 35, 65281]), ssldump_compatible=True,
+    )
+    assert compat == [("server", "tls|server|v=771|c=49200|e=0-11-35-65281|sv=")]
+
+
+def test_ssldump_tls_client_grease() -> None:
+    def extension(kind: int, data: bytes) -> bytes:
+        return struct.pack("!HH", kind, len(data)) + data
+
+    extensions = b"".join((
+        extension(0x2A2A, b""),
+        extension(10, struct.pack("!HHHH", 6, 0x3A3A, 4588, 29)),
+        extension(13, struct.pack("!HH", 2, 0x0804)),
+        extension(43, b"\x02\x03\x04"),
+    ))
+    body = (
+        b"\x03\x03" + bytes(32) + b"\x00"
+        + struct.pack("!HHH", 4, 0x0A0A, 4865) + b"\x01\x00"
+        + struct.pack("!H", len(extensions)) + extensions
+    )
+    assert fanfp.tls_client_features(body, ssldump_compatible=True) == (
+        "tls|client|v=771|c=4865|e=10-13-43|g=14906-4588-29|p=|sv=|alpn=|sig="
+    )
+    assert fanfp.tls_client_features(body) == (
+        "tls|client|v=771|c=4865|e=10-13-43|g=4588-29|p=|sv=772|alpn=|sig=2052"
+    )
 
 
 def main() -> int:
@@ -190,6 +217,7 @@ def main() -> int:
     test_ipv6_extension_headers()
     test_tcp_segmentation()
     test_tls_server_hello_volatile_extensions()
+    test_ssldump_tls_client_grease()
     return 0
 
 

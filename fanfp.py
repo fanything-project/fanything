@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import ipaddress
@@ -12,6 +14,7 @@ import json
 import struct
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
 
@@ -814,30 +817,160 @@ def parse_x509_certificate_features(cert: bytes, index: int = 0) -> str:
     )
 
 
-def parse_tls_certificate_features(body: bytes) -> Iterator[str]:
-    for offset in (0, 1):
+class SharedLibcryptoUnavailable(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def ssldump_libcrypto() -> ctypes.CDLL:
+    """Bind the OpenSSL accessors used by ssldump's certificate fingerprint."""
+    try:
+        path = ctypes.util.find_library("crypto")
+        if not path:
+            raise OSError("no shared libcrypto found")
+        lib = ctypes.CDLL(path)
+        ptr = ctypes.c_void_p
+        ptr_out = ctypes.POINTER(ptr)
+        int_out = ctypes.POINTER(ctypes.c_int)
+        integer = ctypes.c_int
+        string = ctypes.c_char_p
+        signatures = (
+            ("d2i_X509", ptr, ptr, ctypes.POINTER(string), ctypes.c_long),
+            ("X509_free", None, ptr),
+            ("X509_get_version", ctypes.c_long, ptr),
+            ("X509_get0_serialNumber", ptr, ptr),
+            ("ASN1_STRING_length", integer, ptr),
+            ("X509_get0_signature", None, ptr, ptr_out, ptr),
+            ("X509_get0_tbs_sigalg", ptr, ptr),
+            ("X509_ALGOR_get0", None, ptr_out, ptr, ptr, ptr),
+            ("OBJ_obj2txt", integer, string, integer, ptr, integer),
+            ("OBJ_nid2obj", ptr, integer),
+            ("X509_get_issuer_name", ptr, ptr),
+            ("X509_get_subject_name", ptr, ptr),
+            ("X509_NAME_oneline", ptr, ptr, string, integer),
+            ("X509_get_pubkey", ptr, ptr),
+            ("EVP_PKEY_free", None, ptr),
+            ("X509_get0_notBefore", ptr, ptr),
+            ("X509_get0_notAfter", ptr, ptr),
+            ("ASN1_TIME_diff", integer, int_out, int_out, ptr, ptr),
+            ("X509_get_ext_count", integer, ptr),
+            ("X509_get_ext", ptr, ptr, integer),
+            ("X509_EXTENSION_get_object", ptr, ptr),
+            ("X509_EXTENSION_get_critical", integer, ptr),
+        )
+        for name, result, *arguments in signatures:
+            function = getattr(lib, name)
+            function.restype = result
+            function.argtypes = arguments
+        for old_name in ("EVP_PKEY_bits", "EVP_PKEY_base_id"):
+            new_name = old_name.replace("EVP_PKEY_", "EVP_PKEY_get_")
+            function = getattr(lib, new_name, None) or getattr(lib, old_name)
+            function.restype = integer
+            function.argtypes = [ptr]
+            setattr(lib, new_name, function)
+    except (OSError, AttributeError) as exc:
+        raise SharedLibcryptoUnavailable(
+            "--ssldump-compatible X.509 fingerprints require shared OpenSSL "
+            "libcrypto (1.1.1 or later)"
+        ) from exc
+    return lib
+
+
+def ssldump_certificate_features(der: bytes) -> str:
+    lib = ssldump_libcrypto()
+    cursor = ctypes.c_char_p(der)
+    certificate = lib.d2i_X509(None, ctypes.byref(cursor), len(der))
+    if not certificate:
+        raise ValueError("invalid X.509 certificate")
+
+    def oid(obj: Optional[int]) -> str:
+        text = ctypes.create_string_buffer(128)
+        if obj:
+            lib.OBJ_obj2txt(text, len(text), obj, 1)
+        return text.value.decode("ascii")
+
+    def algorithm(alg: Optional[int]) -> str:
+        obj = ctypes.c_void_p()
+        lib.X509_ALGOR_get0(ctypes.byref(obj), None, None, alg)
+        return oid(obj.value)
+
+    def name(dn: int) -> str:
+        text = ctypes.create_string_buffer(1024)
+        lib.X509_NAME_oneline(dn, text, len(text))
+        return text.value.decode("ascii")
+
+    public_key = None
+    try:
+        sig = ctypes.c_void_p()
+        lib.X509_get0_signature(None, ctypes.byref(sig), certificate)
+        signature = algorithm(sig.value)
+        tbs_signature = algorithm(lib.X509_get0_tbs_sigalg(certificate))
+        version = lib.X509_get_version(certificate)
+        serial_length = lib.ASN1_STRING_length(lib.X509_get0_serialNumber(certificate))
+        issuer = name(lib.X509_get_issuer_name(certificate))
+        subject = name(lib.X509_get_subject_name(certificate))
+        days, seconds = ctypes.c_int(), ctypes.c_int()
+        validity_days = 0
+        if lib.ASN1_TIME_diff(
+            ctypes.byref(days), ctypes.byref(seconds),
+            lib.X509_get0_notBefore(certificate), lib.X509_get0_notAfter(certificate),
+        ):
+            validity_days = days.value + int(bool(seconds.value))
+        public_key = lib.X509_get_pubkey(certificate)
+        bits = lib.EVP_PKEY_get_bits(public_key) if public_key else 0
+        spki = ""
+        if public_key:
+            spki = oid(lib.OBJ_nid2obj(lib.EVP_PKEY_get_base_id(public_key)))
+        extensions = []
+        for index in range(lib.X509_get_ext_count(certificate)):
+            ext = lib.X509_get_ext(certificate, index)
+            flag = "c" if lib.X509_EXTENSION_get_critical(ext) else "n"
+            extensions.append(f"{flag}:{oid(lib.X509_EXTENSION_get_object(ext))}")
+        # ssldump uses a 2048-byte buffer, including the terminating NUL.
+        extension_text = ",".join(extensions)[:2047]
+        return (
+            f"x509|server|idx=|ver={version}|serial_len={serial_length}|sig={signature}"
+            f"|tbs_sig={tbs_signature}|issuer={issuer}|subject={subject}|valid_days={validity_days}"
+            f"|spki_alg={spki}|spki_param=|pk_bits={bits}|san=|ku=|eku=|bc=|ski=|aki=|pol=|aia="
+            f"|crldp=|nc=|ext={extension_text}"
+        )
+    finally:
+        lib.EVP_PKEY_free(public_key)
+        lib.X509_free(certificate)
+
+
+def parse_tls_certificate_features(
+    body: bytes, *, ssldump_compatible: bool = False,
+) -> Iterator[str]:
+    for tls13 in (False, True):
         try:
-            certs, _ = read_vec(body, offset, 3)
+            _, offset = read_vec(body, 0, 1) if tls13 else (b"", 0)
+            certs, end = read_vec(body, offset, 3)
+            if end != len(body):
+                continue
+            chain = []
             co = 0
-            index = 0
             while co < len(certs):
                 cert, co = read_vec(certs, co, 3)
-                features = parse_x509_certificate_features(cert, index)
-                if co < len(certs):
-                    try:
-                        # TLS 1.3 certificate extensions after each certificate.
-                        _, new_co = read_vec(certs, co, 2)
-                        co = new_co
-                    except ValueError:
-                        pass
-                yield features
-                index += 1
-            return
-        except (struct.error, ValueError):
+                if tls13:
+                    _, co = read_vec(certs, co, 2)
+                chain.append(cert)
+        except ValueError:
             continue
+        for index, cert in enumerate(chain):
+            try:
+                if ssldump_compatible:
+                    yield ssldump_certificate_features(cert)
+                else:
+                    yield parse_x509_certificate_features(cert, index)
+            except (struct.error, ValueError):
+                continue
+        return
 
 
-def parse_tls_handshake(payload: bytes, strict: bool = False) -> List[Tuple[str, str]]:
+def parse_tls_handshake(
+    payload: bytes, strict: bool = False, *, ssldump_compatible: bool = False,
+) -> List[Tuple[str, str]]:
     results: List[Tuple[str, str]] = []
     offset = 0
     while offset + 5 <= len(payload):
@@ -860,11 +993,16 @@ def parse_tls_handshake(payload: bytes, strict: bool = False) -> List[Tuple[str,
         body = record[4 : 4 + hs_len]
         try:
             if hs_type == TLS_CLIENT_HELLO:
-                results.append(("client", tls_client_features(body, "tls")))
+                features = tls_client_features(body, ssldump_compatible=ssldump_compatible)
+                results.append(("client", features))
             elif hs_type == TLS_SERVER_HELLO:
-                results.append(("server", tls_server_features(body, "tls")))
+                features = tls_server_features(body, ssldump_compatible=ssldump_compatible)
+                results.append(("server", features))
             elif hs_type == TLS_CERTIFICATE:
-                results.extend(("server", features) for features in parse_tls_certificate_features(body))
+                certificates = parse_tls_certificate_features(
+                    body, ssldump_compatible=ssldump_compatible,
+                )
+                results.extend(("server", features) for features in certificates)
         except (struct.error, ValueError):
             if strict:
                 raise
@@ -990,7 +1128,9 @@ def parse_rdp_x224(payload: bytes, strict: bool = False) -> List[Tuple[str, str]
     return results
 
 
-def tls_client_features(body: bytes, protocol: str = "tls") -> str:
+def tls_client_features(
+    body: bytes, protocol: str = "tls", *, ssldump_compatible: bool = False,
+) -> str:
     off = 0
     version = struct.unpack_from("!H", body, off)[0]; off += 2 + 32
     session, off = read_vec(body, off, 1)
@@ -1010,9 +1150,13 @@ def tls_client_features(body: bytes, protocol: str = "tls") -> str:
             if not is_grease(et):
                 ext_types.append(et)
             if et == 10 and len(ed) >= 2:
-                groups = join_ints(u16s(ed[2:]))
+                values = u16s(ed[2:])
+                groups = join_values(values) if ssldump_compatible else join_ints(values)
             elif et == 11 and ed:
                 points = "-".join(str(x) for x in ed[1:])
+            elif ssldump_compatible:
+                # ssldump includes these extension IDs but leaves their fields empty.
+                continue
             elif et == 43 and ed:
                 versions = join_ints(u16s(ed[1:]))
             elif et == 16 and len(ed) >= 2:
@@ -1026,7 +1170,9 @@ def tls_client_features(body: bytes, protocol: str = "tls") -> str:
     return f"{protocol}|client|v={version}|c={join_ints(u16s(ciphers))}|e={join_ints(ext_types)}|g={groups}|p={points}|sv={versions}|alpn={alpn}|sig={sigs}"
 
 
-def tls_server_features(body: bytes, protocol: str = "tls") -> str:
+def tls_server_features(
+    body: bytes, protocol: str = "tls", *, ssldump_compatible: bool = False,
+) -> str:
     off = 0
     version = struct.unpack_from("!H", body, off)[0]; off += 2 + 32
     _, off = read_vec(body, off, 1)
@@ -1039,9 +1185,9 @@ def tls_server_features(body: bytes, protocol: str = "tls") -> str:
         while eo + 4 <= len(ext_blob):
             et, el = struct.unpack_from("!HH", ext_blob, eo); eo += 4
             ed = ext_blob[eo : eo + el]; eo += el
-            if et == 43 and len(ed) == 2:
+            if not ssldump_compatible and et == 43 and len(ed) == 2:
                 selected_version = str(struct.unpack("!H", ed)[0])
-            if not is_grease(et) and et not in TLS_SERVER_HELLO_VOLATILE_EXTENSIONS:
+            if ssldump_compatible or et not in TLS_SERVER_HELLO_VOLATILE_EXTENSIONS:
                 ext_types.append(et)
     return f"{protocol}|server|v={version}|c={cipher}|e={join_ints(ext_types)}|sv={selected_version}"
 
@@ -1489,6 +1635,8 @@ def extract(
     path: Path,
     error_handler: Optional[Callable[[str, Exception], None]] = None,
     strict: bool = False,
+    *,
+    ssldump_compatible: bool = False,
 ) -> Iterator[Dict[str, object]]:
     seen = set()
     streams: Dict[Tuple[str, int, str, int], TcpStreamBuffer] = {}
@@ -1510,6 +1658,7 @@ def extract(
                 tls_results = parse_tls_handshake(
                     stream_payload,
                     strict=strict and has_complete_tls_record(stream_payload),
+                    ssldump_compatible=ssldump_compatible,
                 )
             except (struct.error, ValueError) as exc:
                 if strict and not error_handler:
@@ -1623,6 +1772,11 @@ def main() -> int:
         action="store_true",
         help="print skipped malformed record details to stderr",
     )
+    parser.add_argument(
+        "--ssldump-compatible",
+        action="store_true",
+        help="use ssldump's passive TLS and X.509 fingerprint inputs",
+    )
     args = parser.parse_args()
 
     def report_error(message: str, exc: Exception) -> None:
@@ -1631,8 +1785,14 @@ def main() -> int:
         if args.verbose_errors:
             print(f"{message}: {exc}", file=sys.stderr)
 
-    for item in extract(args.pcap, report_error, strict=args.strict):
-        print(json.dumps(item, sort_keys=True))
+    try:
+        for item in extract(
+            args.pcap, report_error, strict=args.strict,
+            ssldump_compatible=args.ssldump_compatible,
+        ):
+            print(json.dumps(item, sort_keys=True))
+    except SharedLibcryptoUnavailable as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
     return 0
 
 
